@@ -1,0 +1,552 @@
+//@version=6
+indicator("NXS PREMIUM & LIQUIDITY SCANNER (35-Call Magazine)", shorttitle="NXS SCANNER", overlay=true)
+
+//══════════════════════════════════════════════════════════════════════════════
+// BLOCK 1: ZERO-SETUP MAGAZINE LOADER, SWEET-SPOT & LIQUIDITY SETTINGS
+//══════════════════════════════════════════════════════════════════════════════
+grp_mag = "1. Zero-Setup Magazine Loader (Auto-Chain)"
+opt_root     = input.string("SPY", "Option Root Ticker", options=["SPY", "QQQ", "SPXW", "SPX", "NDX", "IWM", "SMH", "TSLA", "NVDA", "AAPL"], group=grp_mag)
+custom_root  = input.string("", "Custom Root Override (Optional - Use CAPS)", group=grp_mag)
+opt_exch     = input.string("OPRA", "Options Exchange Prefix", options=["OPRA", "CBOE", "BATS", "NYSE", "NASDAQ", "AMEX"], group=grp_mag)
+
+exp_mode     = input.string("Auto 0DTE (Today NY)", "Expiration Date Mode", options=["Auto 0DTE (Today NY)", "Auto 0DTE (Last Chart Bar)", "Manual (YYMMDD Below)"], group=grp_mag, tooltip="Auto Today NY pulls today's 0DTE date automatically (rolls Sat/Sun back to Friday). Last Chart Bar uses the chart's most recent candle date. Manual uses the YYMMDD field below.")
+exp_code     = input.string("261209", "Manual Expiration Override (YYMMDD)", group=grp_mag, tooltip="Only used when Expiration Date Mode is set to Manual.")
+
+anchor_mode  = input.string("Auto: NY Open (09:30 Print)", "Strike Anchor Mode", options=["Auto: NY Open (09:30 Print)", "Manual Override"], group=grp_mag, tooltip="Automatically pulls the underlying's 09:30 NY Open print and rounds to the nearest valid strike increment.")
+anchor_strk  = input.float(600.0, "Manual Anchor Strike Override", step=1.0, group=grp_mag, tooltip="Only used when Strike Anchor Mode is set to Manual Override (or as fallback if underlying is unavailable).")
+
+step_mode    = input.string("Auto (SPY/QQQ=$1, SPXW=$5)", "Strike Step Mode", options=["Auto (SPY/QQQ=$1, SPXW=$5)", "Manual Override"], group=grp_mag, tooltip="Automatically sets $1 increments for SPY/QQQ and $5 increments for SPXW/SPX.")
+strk_step    = input.float(1.0, "Manual Strike Step Override", step=0.5, group=grp_mag, tooltip="Only used when Strike Step Mode is set to Manual Override.")
+strk_format  = input.string("Auto (.0 for Whole Numbers)", "Ticker Strike Formatting", options=["Auto (.0 for Whole Numbers)", "Integer Only (No .0)", "Exact Decimal"], group=grp_mag)
+
+grp_zone = "2A. Target Premium Chamber ($700 - $750 Sweet Spot)"
+prem_floor   = input.float(7.00, "Target Premium Floor ($7.00 = $700)", step=0.10, group=grp_zone)
+prem_ceil    = input.float(7.50, "Target Premium Ceiling ($7.50 = $750)", step=0.10, group=grp_zone)
+prem_ideal   = input.float(7.25, "Ideal Bullseye Premium ($7.25 = $725)", step=0.05, group=grp_zone)
+
+grp_liq = "2B. Engine Mode & Live Liquidity Radar"
+scan_engine  = input.string("Both (Premium + Liquidity)", "Scanner Engine Mode (Either / Or / Both)", options=["Both (Premium + Liquidity)", "Liquidity Only", "Premium Chamber Only"], group=grp_liq, tooltip="Choose Pure Liquidity radar, Pure $700-$750 Premium Chamber, or Both side-by-side.")
+rank_mode    = input.string("Premium Bullseye + Liq Badge", "Both Mode: Center Focus", options=["Premium Bullseye + Liq Badge", "Most Liquid Inside Target Zone", "Most Liquid Overall (35-Chain)"], group=grp_liq, tooltip="Only applies when Scanner Engine Mode is set to Both.")
+liq_metric   = input.string("Live Rolling $ Flow", "Liquidity Metric", options=["Live Rolling $ Flow", "Live Rolling Contracts", "Session Total $ Volume", "Session Total Contracts"], group=grp_liq, tooltip="Live Rolling tracks active flow over the last N minutes (auto-zeros stale strikes). Dollar Flow (Vol x Price x 100) keeps cheap OTM lottos from stealing #1.")
+flow_mins    = input.int(5, "Live Rolling Flow Window (Minutes)", minval=1, maxval=60, group=grp_liq)
+show_liq_row = input.bool(true, "Both Mode: Pin Dedicated LIQ #1 Row/Cell", group=grp_liq, tooltip="Pins the #1 most liquid strike onto the HUD even in Single Bullseye mode.")
+
+grp_hud = "3. HUD Architecture, Display Fields & Sleek Mode"
+sleek_mode   = input.bool(false, "Enable Sleek Mode (Ultra-Clean Minimal Pill)", group=grp_hud, tooltip="Replaces the full HUD with a razor-thin translucent floating pill showing only the active contract(s) with minimal screen clutter.")
+sleek_bg     = input.color(color.new(#0B0E14, 32), "Sleek Mode: Glass Pill Background", group=grp_hud)
+show_strk    = input.bool(true, "Show Strike (e.g. 603C)", group=grp_hud)
+show_prem    = input.bool(true, "Show Premium (e.g. $725)", group=grp_hud)
+show_vol_txt = input.bool(true, "Show Flow / Volume Readout (e.g. $1.8M)", group=grp_hud)
+hud_style    = input.string("Vertical Stack (1-Column Slim)", "HUD Orientation & Style", options=["Vertical Stack (1-Column Slim)", "Horizontal Tape (Bottom/Top Bar)", "Classic Table"], group=grp_hud)
+hud_mode     = input.string("Single Bullseye (1-Strike Only)", "Strike Scope (Full HUD Mode)", options=["Single Bullseye (1-Strike Only)", "In-Zone Only (Target Filter)", "Sniper Pill (3-Strike Compact)", "Full Strike Ladder"], group=grp_hud)
+ladder_rad   = input.int(5, "Full Ladder: Strikes Above/Below Center", minval=0, maxval=17, group=grp_hud)
+show_hdr     = input.bool(false, "Show HUD Header Cell", group=grp_hud)
+price_fmt    = input.string("Total Dollars ($725)", "Premium Display Format", options=["Total Dollars ($725)", "Contract Price ($7.25)", "Both ($7.25 | $725)"], group=grp_hud)
+hide_na      = input.bool(true, "Hide Unloaded / Zero-Volume Strikes", group=grp_hud)
+hud_pos      = input.string("Bottom Right", "Scanner HUD Position", options=["Top Right", "Middle Right", "Bottom Right", "Top Left", "Middle Left", "Bottom Left", "Top Center", "Bottom Center"], group=grp_hud)
+hud_size     = input.string("Large", "HUD Text Size", options=["Tiny", "Small", "Normal", "Large", "Huge"], group=grp_hud)
+
+col_chamber  = input.color(color.new(#00FF00, 10), "Chambered — In Zone (BG / Text)", inline="c1", group=grp_hud)
+txt_chamber  = input.color(color.new(#000000, 0),  "", inline="c1", group=grp_hud)
+col_liq      = input.color(color.new(#00E5FF, 10), "Most Liquid — Cyan (BG / Text)", inline="c2", group=grp_hud)
+txt_liq      = input.color(color.new(#000000, 0),  "", inline="c2", group=grp_hud)
+col_closest  = input.color(color.new(#FFD700, 10), "Closest Fallback — Gold (BG / Text)", inline="c3", group=grp_hud)
+txt_closest  = input.color(color.new(#000000, 0),  "", inline="c3", group=grp_hud)
+col_ghost    = input.color(color.new(#0A0A0A, 25), "Out-of-Zone — Ghosted (BG / Text)", inline="c4", group=grp_hud)
+txt_ghost    = input.color(color.new(#707070, 0),  "", inline="c4", group=grp_hud)
+col_header   = input.color(color.new(#111111, 10), "Header (BG / Text)", inline="c5", group=grp_hud)
+txt_header   = input.color(color.new(#FFFFFF, 0),  "", inline="c5", group=grp_hud)
+
+grp_alt = "4. Shift Alerts"
+alt_shift    = input.bool(false, "Alert When New Strike Enters the Chamber", group=grp_alt)
+alt_liq      = input.bool(false, "Alert When #1 Most Liquid Strike Shifts", group=grp_alt)
+
+bool use_prem = scan_engine != "Liquidity Only"
+bool use_liq  = scan_engine != "Premium Chamber Only"
+
+
+//══════════════════════════════════════════════════════════════════════════════
+// BLOCK 2: AUTO-ROOT MAPPING, NY OPEN ANCHOR, AUTO-0DTE & UDT TELEMETRY
+//══════════════════════════════════════════════════════════════════════════════
+type OptTelemetry
+    float px
+    float dayVol
+    float flowVol
+    int   lastTime
+    int   dayKey
+
+string eff_root = custom_root != "" ? custom_root : opt_root
+
+// Auto Strike Step Increment ($1 SPY/QQQ, $5 SPXW/SPX, $10 NDX)
+float auto_step = switch eff_root
+    "SPXW" => 5.0
+    "SPX"  => 5.0
+    "NDX"  => 10.0
+    => 1.0
+float eff_step = step_mode == "Manual Override" ? strk_step : auto_step
+
+// Map Option Root -> Underlying RTH Symbol to Pull Exact 09:30 NY Open (1 Request Call)
+string und_sym = switch eff_root
+    "SPY"  => "AMEX:SPY"
+    "QQQ"  => "NASDAQ:QQQ"
+    "SPXW" => "SP:SPX"
+    "SPX"  => "SP:SPX"
+    "NDX"  => "NASDAQ:NDX"
+    "IWM"  => "AMEX:IWM"
+    "SMH"  => "NASDAQ:SMH"
+    "TSLA" => "NASDAQ:TSLA"
+    "NVDA" => "NASDAQ:NVDA"
+    "AAPL" => "NASDAQ:AAPL"
+    => eff_root
+
+string und_rth = ticker.modify(und_sym, session.regular)
+[und_ny_open, und_rth_close] = request.security(und_rth, "D", [open, close], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+
+// Lock Active Expiration Date Once on Bar 0
+var string eff_exp = na
+if na(eff_exp)
+    if exp_mode == "Auto 0DTE (Today NY)"
+        int nyDow = dayofweek(timenow, "America/New_York")
+        int adjMs = nyDow == dayofweek.saturday ? -86400000 : nyDow == dayofweek.sunday ? -172800000 : 0
+        eff_exp := str.format_time(timenow + adjMs, "yyMMdd", "America/New_York")
+    else if exp_mode == "Auto 0DTE (Last Chart Bar)"
+        int refTs = nz(last_bar_time, timenow)
+        eff_exp := str.format_time(refTs, "yyMMdd", "America/New_York")
+    else
+        eff_exp := exp_code
+
+f_format_strike(float s) =>
+    bool is_whole    = s == math.floor(s)
+    string whole_str = str.tostring(math.round(s))
+    string dec_str   = str.tostring(s)
+    strk_format == "Auto (.0 for Whole Numbers)" ? (is_whole ? whole_str + ".0" : dec_str) : strk_format == "Integer Only (No .0)" ? (is_whole ? whole_str : dec_str) : dec_str
+
+f_disp_strike(float s) =>
+    s == math.floor(s) ? str.tostring(math.round(s)) : str.tostring(s)
+
+f_build_sym(int idx, float _anchor, float _step, string _exp) =>
+    float s_val  = _anchor + ((idx - 17) * _step)
+    string s_str = f_format_strike(s_val)
+    opt_exch + ":" + eff_root + _exp + "C" + s_str
+
+f_telemetry(simple int _flowMins) =>
+    int dKey = year(time, "America/New_York") * 10000 + month(time, "America/New_York") * 100 + dayofmonth(time, "America/New_York")
+    var int   prevDayKey = na
+    var float dVol       = 0.0
+    var array<int>   tQ  = array.new<int>()
+    var array<float> vQ  = array.new<float>()
+    var float fVol       = 0.0
+
+    float curV = nz(volume, 0.0)
+    bool  newD = na(prevDayKey) or dKey != prevDayKey
+    if newD
+        dVol := curV
+        array.clear(tQ)
+        array.clear(vQ)
+        fVol := 0.0
+        prevDayKey := dKey
+    else
+        dVol += curV
+
+    int winMs = _flowMins * 60000
+    array.push(tQ, time)
+    array.push(vQ, curV)
+    fVol += curV
+
+    while array.size(tQ) > 0 and (time - array.get(tQ, 0)) > winMs
+        array.shift(tQ)
+        fVol := math.max(0.0, fVol - array.shift(vQ))
+
+    OptTelemetry.new(close, dVol, fVol, time, dKey)
+
+
+//══════════════════════════════════════════════════════════════════════════════
+// BLOCK 3: 35-CALL DYNAMIC TELEMETRY LOOP (LOCKED ON LAST HISTORICAL BAR)
+//══════════════════════════════════════════════════════════════════════════════
+var float locked_anchor = na
+array<OptTelemetry> raw_arr = array.new<OptTelemetry>(35, na)
+
+bool run_chain = barstate.islastconfirmedhistory or barstate.islast
+
+if run_chain
+    if na(locked_anchor)
+        float raw_ref = anchor_mode == "Manual Override" ? anchor_strk : nz(und_ny_open, nz(und_rth_close, anchor_strk))
+        locked_anchor := math.round(raw_ref / eff_step) * eff_step
+
+    for i = 0 to 34
+        string sym_i     = f_build_sym(i, locked_anchor, eff_step, eff_exp)
+        OptTelemetry t_i = request.security(sym_i, timeframe.period, f_telemetry(flow_mins), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        array.set(raw_arr, i, t_i)
+
+
+//══════════════════════════════════════════════════════════════════════════════
+// BLOCK 4: CHAMBER CLASSIFICATION & LIVE LIQUIDITY SOLVER
+//══════════════════════════════════════════════════════════════════════════════
+int chartDayKey = year(time, "America/New_York") * 10000 + month(time, "America/New_York") * 100 + dayofmonth(time, "America/New_York")
+int flowWinMs   = flow_mins * 60000
+
+array<float> prem_arr  = array.new<float>(35, na)
+array<float> score_arr = array.new<float>(35, 0.0)
+
+bool is_dollar_metric = liq_metric == "Live Rolling $ Flow" or liq_metric == "Session Total $ Volume"
+
+int   best_prem_idx = -1
+float min_diff      = 999999.0
+bool  any_in_zone   = false
+int   valid_loaded  = 0
+
+int   liq_all_idx   = -1
+float max_liq_all   = -1.0
+int   liq_zone_idx  = -1
+float max_liq_zone  = -1.0
+
+if run_chain and not na(locked_anchor)
+    for i = 0 to 34
+        OptTelemetry obj = array.get(raw_arr, i)
+        if not na(obj) and not na(obj.px) and obj.px > 0
+            valid_loaded += 1
+            float pr     = obj.px
+            bool sameDay = obj.dayKey == chartDayKey
+            int  ageMs   = not na(obj.lastTime) ? int(math.max(0, time - obj.lastTime)) : 999999999
+
+            // Gate stale carry-forward volume so quiet contracts score 0 live flow
+            float effDayV  = sameDay ? nz(obj.dayVol, 0.0) : 0.0
+            float effFlowV = (sameDay and ageMs <= flowWinMs) ? nz(obj.flowVol, 0.0) : 0.0
+
+            float liqScore = switch liq_metric
+                "Live Rolling $ Flow"    => effFlowV * pr * 100.0
+                "Live Rolling Contracts" => effFlowV
+                "Session Total $ Volume" => effDayV * pr * 100.0
+                => effDayV
+
+            array.set(prem_arr,  i, pr)
+            array.set(score_arr, i, liqScore)
+
+            bool in_z = pr >= prem_floor and pr <= prem_ceil
+            if in_z
+                any_in_zone := true
+                if liqScore > max_liq_zone
+                    max_liq_zone := liqScore
+                    liq_zone_idx := i
+
+            if liqScore > max_liq_all
+                max_liq_all := liqScore
+                liq_all_idx := i
+
+            float diff = math.abs(pr - prem_ideal)
+            if diff < min_diff
+                min_diff      := diff
+                best_prem_idx := i
+
+// Resolve primary focused contract based on Engine Mode + Ranking Mode
+bool liq_primary = not use_prem or (use_liq and rank_mode == "Most Liquid Overall (35-Chain)")
+int best_idx = not use_prem
+     ? ((liq_all_idx != -1 and max_liq_all > 0) ? liq_all_idx : best_prem_idx)
+     : not use_liq
+     ? best_prem_idx
+     : rank_mode == "Most Liquid Overall (35-Chain)"
+     ? ((liq_all_idx != -1 and max_liq_all > 0) ? liq_all_idx : best_prem_idx)
+     : rank_mode == "Most Liquid Inside Target Zone"
+     ? ((liq_zone_idx != -1 and max_liq_zone > 0) ? liq_zone_idx : best_prem_idx)
+     : best_prem_idx
+
+var float last_best_strike = na
+if run_chain and use_prem and best_idx != -1 and not na(locked_anchor)
+    float curr_best_s = locked_anchor + ((best_idx - 17) * eff_step)
+    if alt_shift and not na(last_best_strike) and curr_best_s != last_best_strike and barstate.isrealtime
+        alert("NXS SCANNER: Chamber Shifted to " + eff_root + " " + f_disp_strike(curr_best_s) + "C @ $" + str.tostring(array.get(prem_arr, best_idx), "#.00"), alert.freq_once_per_bar)
+    last_best_strike := curr_best_s
+
+var float last_liq_strike = na
+if run_chain and use_liq and liq_all_idx != -1 and max_liq_all > 0 and not na(locked_anchor)
+    float curr_liq_s = locked_anchor + ((liq_all_idx - 17) * eff_step)
+    if alt_liq and not na(last_liq_strike) and curr_liq_s != last_liq_strike and barstate.isrealtime
+        alert("NXS SCANNER: #1 Most Liquid Shifted to " + eff_root + " " + f_disp_strike(curr_liq_s) + "C @ $" + str.tostring(array.get(prem_arr, liq_all_idx), "#.00"), alert.freq_once_per_bar)
+    last_liq_strike := curr_liq_s
+
+
+//══════════════════════════════════════════════════════════════════════════════
+// BLOCK 5: MULTI-ORIENTATION OBSIDIAN HUD & SLEEK MODE RENDERER
+//══════════════════════════════════════════════════════════════════════════════
+f_get_size(string s) =>
+    s == "Tiny" ? size.tiny : s == "Small" ? size.small : s == "Normal" ? size.normal : s == "Large" ? size.large : size.huge
+
+f_get_pos(string p) =>
+    p == "Top Right" ? position.top_right : p == "Middle Right" ? position.middle_right : p == "Bottom Right" ? position.bottom_right : p == "Top Left" ? position.top_left : p == "Middle Left" ? position.middle_left : p == "Bottom Left" ? position.bottom_left : p == "Top Center" ? position.top_center : position.bottom_center
+
+f_fmt_prem(float pr) =>
+    if price_fmt == "Total Dollars ($725)"
+        "$" + str.tostring(pr * 100, "#")
+    else if price_fmt == "Contract Price ($7.25)"
+        "$" + str.tostring(pr, "#.00")
+    else
+        "$" + str.tostring(pr, "#.00") + " ($" + str.tostring(pr * 100, "#") + ")"
+
+f_fmt_vol(float v, bool isDlr) =>
+    string pfx = isDlr ? "$" : ""
+    v >= 1000000.0 ? (pfx + str.tostring(v / 1000000.0, "#.##") + "M")
+     : v >= 1000.0 ? (pfx + str.tostring(v / 1000.0, "#.#") + "K")
+     : (pfx + str.tostring(math.round(v), "#"))
+
+// Cleanly joins only enabled fields with zero dangling separators
+f_join_fields(string s_txt, string p_txt, string v_txt, string sep, bool inc_s, bool inc_p, bool inc_v) =>
+    string out = ""
+    if inc_s and s_txt != ""
+        out := s_txt
+    if inc_p and p_txt != ""
+        out := out != "" ? (out + sep + p_txt) : p_txt
+    if inc_v and v_txt != ""
+        out := out != "" ? (out + sep + v_txt) : v_txt
+    out != "" ? out : s_txt
+
+// Two-line formatter for Horizontal Tape cells
+f_join_horiz(string s_txt, string p_txt, string v_txt, bool inc_s, bool inc_p, bool inc_v) =>
+    string line2 = ""
+    if inc_p and p_txt != ""
+        line2 := p_txt
+    if inc_v and v_txt != ""
+        line2 := line2 != "" ? (line2 + " · " + v_txt) : v_txt
+    string out = ""
+    if inc_s and s_txt != ""
+        out := line2 != "" ? (s_txt + "\n" + line2) : s_txt
+    else
+        out := line2 != "" ? line2 : s_txt
+    out
+
+color sleek_frame = color.new(use_liq ? col_liq : col_chamber, 65)
+var table hud = table.new(
+     f_get_pos(hud_pos), 40, 42,
+     border_width = sleek_mode ? 0 : 1,
+     border_color = color.new(#FFFFFF, 85),
+     frame_width  = sleek_mode ? 1 : 0,
+     frame_color  = sleek_frame)
+
+if barstate.islast and not na(locked_anchor)
+    table.clear(hud, 0, 0, 39, 41)
+    string txt_sz   = hud_size
+    string zone_str = "$" + str.tostring(prem_floor * 100, "#") + "-$" + str.tostring(prem_ceil * 100, "#")
+    string met_tag  = liq_metric == "Live Rolling $ Flow" ? (str.tostring(flow_mins) + "m$") : liq_metric == "Live Rolling Contracts" ? (str.tostring(flow_mins) + "mV") : liq_metric == "Session Total $ Volume" ? "Day$" : "DayV"
+    bool   eff_vol  = use_liq and show_vol_txt
+
+    if valid_loaded == 0
+        table.cell(hud, 0, 0, "NO CHAIN: " + eff_root + eff_exp + "C" + f_disp_strike(locked_anchor), bgcolor=color.new(#8B0000, 20), text_color=color.white, text_size=f_get_size(txt_sz))
+    else
+        bool   has_liq_king = use_liq and liq_all_idx != -1 and max_liq_all > 0
+        float  liq_king_s   = has_liq_king ? locked_anchor + ((liq_all_idx - 17) * eff_step) : na
+        float  liq_king_pr  = has_liq_king ? array.get(prem_arr, liq_all_idx) : na
+        string liq_king_v   = has_liq_king ? f_fmt_vol(max_liq_all, is_dollar_metric) : "0"
+
+        // ---------------------------------------------------------------------
+        // SLEEK MODE: RAZOR-CLEAN FLOATING GLASS PILL (ZERO CLUTTER)
+        // ---------------------------------------------------------------------
+        if sleek_mode
+            bool horiz_sleek = hud_style == "Horizontal Tape (Bottom/Top Bar)"
+            color glow_liq   = color.new(col_liq, 0)
+            color glow_ch    = color.new(col_chamber, 0)
+            color glow_gold  = color.new(col_closest, 0)
+
+            if not use_prem
+                int   idx_s = has_liq_king ? liq_all_idx : best_prem_idx
+                float s_val = locked_anchor + ((idx_s - 17) * eff_step)
+                float pr    = array.get(prem_arr, idx_s)
+                float sc    = array.get(score_arr, idx_s)
+                string pill = f_join_fields(f_disp_strike(s_val) + "C", f_fmt_prem(pr), f_fmt_vol(sc, is_dollar_metric), " · ", show_strk, show_prem, eff_vol)
+                table.cell(hud, 0, 0, pill, bgcolor=sleek_bg, text_color=glow_liq, text_size=f_get_size(txt_sz))
+
+            else if not use_liq
+                float s_val = locked_anchor + ((best_prem_idx - 17) * eff_step)
+                float pr    = array.get(prem_arr, best_prem_idx)
+                bool  in_z  = pr >= prem_floor and pr <= prem_ceil
+                string pill = f_join_fields(f_disp_strike(s_val) + "C", f_fmt_prem(pr), "", " · ", show_strk, show_prem, false)
+                table.cell(hud, 0, 0, pill, bgcolor=sleek_bg, text_color=in_z ? glow_ch : glow_gold, text_size=f_get_size(txt_sz))
+
+            else
+                int   prem_i   = best_idx != -1 ? best_idx : best_prem_idx
+                float prem_s   = locked_anchor + ((prem_i - 17) * eff_step)
+                float prem_pr  = array.get(prem_arr, prem_i)
+                float prem_sc  = array.get(score_arr, prem_i)
+                bool  prem_inz = prem_pr >= prem_floor and prem_pr <= prem_ceil
+
+                if has_liq_king and liq_all_idx == prem_i
+                    string pill = f_join_fields(f_disp_strike(liq_king_s) + "C", f_fmt_prem(liq_king_pr), liq_king_v, " · ", show_strk, show_prem, eff_vol)
+                    table.cell(hud, 0, 0, pill, bgcolor=sleek_bg, text_color=prem_inz ? glow_ch : glow_liq, text_size=f_get_size(txt_sz))
+                else
+                    int ptr = 0
+                    if has_liq_king
+                        string l_body = f_join_fields(f_disp_strike(liq_king_s) + "C", f_fmt_prem(liq_king_pr), liq_king_v, " · ", show_strk, show_prem, eff_vol)
+                        table.cell(hud, horiz_sleek ? ptr : 0, horiz_sleek ? 0 : ptr, "LIQ  " + l_body, bgcolor=sleek_bg, text_color=glow_liq, text_size=f_get_size(txt_sz))
+                        ptr += 1
+
+                    string p_body = f_join_fields(f_disp_strike(prem_s) + "C", f_fmt_prem(prem_pr), f_fmt_vol(prem_sc, is_dollar_metric), " · ", show_strk, show_prem, eff_vol)
+                    table.cell(hud, horiz_sleek ? ptr : 0, horiz_sleek ? 0 : ptr, "CHM  " + p_body, bgcolor=sleek_bg, text_color=prem_inz ? glow_ch : glow_gold, text_size=f_get_size(txt_sz))
+
+        // ---------------------------------------------------------------------
+        // STANDARD FULL HUD MODES (VERTICAL / HORIZONTAL / CLASSIC TABLE)
+        // ---------------------------------------------------------------------
+        else
+            int center_i = best_idx != -1 ? best_idx : 17
+            int radius   = hud_mode == "Single Bullseye (1-Strike Only)" ? 0 : hud_mode == "Sniper Pill (3-Strike Compact)" ? 1 : (hud_mode == "In-Zone Only (Target Filter)" and use_prem) ? 17 : ladder_rad
+            int start_i  = math.max(0, center_i - radius)
+            int end_i    = math.min(34, center_i + radius)
+            bool pin_liq = use_prem and use_liq and show_liq_row and has_liq_king and not liq_primary
+
+            // MODE 1: VERTICAL STACK (1-COLUMN ULTRA-SLIM STRIP)
+            if hud_style == "Vertical Stack (1-Column Slim)"
+                int r_ptr = 0
+                if show_hdr
+                    string hdr_txt = not use_prem ? (eff_root + " @" + f_disp_strike(locked_anchor) + " [LIQ · " + met_tag + "]") : not use_liq ? (eff_root + " @" + f_disp_strike(locked_anchor) + " [" + zone_str + "]") : (eff_root + " @" + f_disp_strike(locked_anchor) + " [" + zone_str + " | " + met_tag + "]")
+                    table.cell(hud, 0, r_ptr, hdr_txt, bgcolor=col_header, text_color=not use_prem ? color.new(col_liq, 0) : color.new(#00FF00, 0), text_size=f_get_size(txt_sz))
+                    r_ptr += 1
+
+                if pin_liq
+                    string lk_body = f_join_fields(f_disp_strike(liq_king_s) + "C", f_fmt_prem(liq_king_pr), liq_king_v, " | ", show_strk, show_prem, eff_vol)
+                    table.cell(hud, 0, r_ptr, "LIQ #1: " + lk_body, bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                    r_ptr += 1
+
+                for i = start_i to end_i
+                    float pr      = array.get(prem_arr, i)
+                    float sc      = array.get(score_arr, i)
+                    float s_val   = locked_anchor + ((i - 17) * eff_step)
+                    bool  valid   = not na(pr) and pr > 0
+                    bool  is_in_z = use_prem and valid and (pr >= prem_floor and pr <= prem_ceil)
+                    bool  is_best = (i == best_idx)
+                    bool  is_liq1 = has_liq_king and (i == liq_all_idx)
+
+                    bool pass_filter = (use_prem and hud_mode == "In-Zone Only (Target Filter)") ? (is_in_z or (not any_in_zone and is_best)) : (valid or not hide_na)
+
+                    if pass_filter
+                        bool hi_liq   = is_liq1 and liq_primary
+                        color row_bg  = hi_liq ? col_liq : is_in_z ? col_chamber : (use_prem and is_best and not any_in_zone ? col_closest : col_ghost)
+                        color row_txt = hi_liq ? txt_liq : is_in_z ? txt_chamber : (use_prem and is_best and not any_in_zone ? txt_closest : txt_ghost)
+                        string s_txt  = f_disp_strike(s_val) + "C"
+                        string p_txt  = valid ? f_fmt_prem(pr) : "N/A"
+                        string v_txt  = valid ? f_fmt_vol(sc, is_dollar_metric) : "-"
+                        string cell_s = f_join_fields(s_txt, p_txt, v_txt, " | ", show_strk, show_prem, eff_vol)
+
+                        table.cell(hud, 0, r_ptr, cell_s, bgcolor=row_bg, text_color=row_txt, text_size=f_get_size(txt_sz))
+                        r_ptr += 1
+
+            // MODE 2: HORIZONTAL TAPE (SINGLE-ROW TOP/BOTTOM BAR)
+            else if hud_style == "Horizontal Tape (Bottom/Top Bar)"
+                int c_ptr = 0
+                if show_hdr
+                    string hdr_sub = not use_prem ? met_tag : zone_str
+                    table.cell(hud, c_ptr, 0, eff_root + " @" + f_disp_strike(locked_anchor) + "\n" + hdr_sub, bgcolor=col_header, text_color=not use_prem ? color.new(col_liq, 0) : color.new(#00FF00, 0), text_size=f_get_size(txt_sz))
+                    c_ptr += 1
+
+                if pin_liq
+                    string lk_body = f_join_fields(f_disp_strike(liq_king_s) + "C", f_fmt_prem(liq_king_pr), liq_king_v, " · ", show_strk, show_prem, eff_vol)
+                    table.cell(hud, c_ptr, 0, "LIQ #1\n" + lk_body, bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                    c_ptr += 1
+
+                for i = start_i to end_i
+                    float pr      = array.get(prem_arr, i)
+                    float sc      = array.get(score_arr, i)
+                    float s_val   = locked_anchor + ((i - 17) * eff_step)
+                    bool  valid   = not na(pr) and pr > 0
+                    bool  is_in_z = use_prem and valid and (pr >= prem_floor and pr <= prem_ceil)
+                    bool  is_best = (i == best_idx)
+                    bool  is_liq1 = has_liq_king and (i == liq_all_idx)
+
+                    bool pass_filter = (use_prem and hud_mode == "In-Zone Only (Target Filter)") ? (is_in_z or (not any_in_zone and is_best)) : (valid or not hide_na)
+
+                    if pass_filter
+                        bool hi_liq    = is_liq1 and liq_primary
+                        color cell_bg  = hi_liq ? col_liq : is_in_z ? col_chamber : (use_prem and is_best and not any_in_zone ? col_closest : col_ghost)
+                        color cell_txt = hi_liq ? txt_liq : is_in_z ? txt_chamber : (use_prem and is_best and not any_in_zone ? txt_closest : txt_ghost)
+                        string s_txt   = f_disp_strike(s_val) + "C"
+                        string p_txt   = valid ? f_fmt_prem(pr) : "N/A"
+                        string v_txt   = valid ? f_fmt_vol(sc, is_dollar_metric) : "-"
+                        string cell_s  = f_join_horiz(s_txt, p_txt, v_txt, show_strk, show_prem, eff_vol)
+
+                        table.cell(hud, c_ptr, 0, cell_s, bgcolor=cell_bg, text_color=cell_txt, text_size=f_get_size(txt_sz))
+                        c_ptr += 1
+
+            // MODE 3: CLASSIC TABLE (DYNAMIC COLUMNS BASED ON FIELD TOGGLES)
+            else
+                bool col_s = show_strk or (not show_prem and not eff_vol)
+                bool col_p = show_prem
+                bool col_v = eff_vol
+                int row_ptr = 0
+
+                if show_hdr
+                    int h_col = 0
+                    if col_s
+                        table.cell(hud, h_col, 0, eff_root + " @" + f_disp_strike(locked_anchor), bgcolor=col_header, text_color=txt_header, text_size=f_get_size(txt_sz))
+                        table.cell(hud, h_col, 1, "CONTRACT", bgcolor=col_header, text_color=color.new(#AAAAAA, 0), text_size=f_get_size(txt_sz))
+                        h_col += 1
+                    if col_p
+                        table.cell(hud, h_col, 0, use_prem ? zone_str : "PRICE", bgcolor=col_header, text_color=use_prem ? color.new(#00FF00, 0) : txt_header, text_size=f_get_size(txt_sz))
+                        table.cell(hud, h_col, 1, "PREMIUM", bgcolor=col_header, text_color=color.new(#AAAAAA, 0), text_size=f_get_size(txt_sz))
+                        h_col += 1
+                    if col_v
+                        table.cell(hud, h_col, 0, met_tag, bgcolor=col_header, text_color=color.new(col_liq, 0), text_size=f_get_size(txt_sz))
+                        table.cell(hud, h_col, 1, "FLOW/VOL", bgcolor=col_header, text_color=color.new(#AAAAAA, 0), text_size=f_get_size(txt_sz))
+                        h_col += 1
+                    string mode_tag = hud_mode == "Single Bullseye (1-Strike Only)" ? "BULLSEYE" : hud_mode == "In-Zone Only (Target Filter)" ? "IN-ZONE" : hud_mode == "Sniper Pill (3-Strike Compact)" ? "SNIPER" : "LADDER"
+                    table.cell(hud, h_col, 0, mode_tag, bgcolor=col_header, text_color=txt_header, text_size=f_get_size(txt_sz))
+                    table.cell(hud, h_col, 1, use_prem ? "STATUS" : "REL FLOW", bgcolor=col_header, text_color=color.new(#AAAAAA, 0), text_size=f_get_size(txt_sz))
+                    row_ptr := 2
+
+                if pin_liq
+                    int lc = 0
+                    if col_s
+                        table.cell(hud, lc, row_ptr, eff_root + " " + f_disp_strike(liq_king_s) + " C", bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                        lc += 1
+                    if col_p
+                        table.cell(hud, lc, row_ptr, f_fmt_prem(liq_king_pr), bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                        lc += 1
+                    if col_v
+                        table.cell(hud, lc, row_ptr, liq_king_v, bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                        lc += 1
+                    table.cell(hud, lc, row_ptr, "MOST LIQUID", bgcolor=col_liq, text_color=txt_liq, text_size=f_get_size(txt_sz))
+                    row_ptr += 1
+
+                for i = start_i to end_i
+                    float pr      = array.get(prem_arr, i)
+                    float sc      = array.get(score_arr, i)
+                    float s_val   = locked_anchor + ((i - 17) * eff_step)
+                    bool  valid   = not na(pr) and pr > 0
+                    bool  is_in_z = use_prem and valid and (pr >= prem_floor and pr <= prem_ceil)
+                    bool  is_best = (i == best_idx)
+                    bool  is_liq1 = has_liq_king and (i == liq_all_idx)
+
+                    bool pass_filter = (use_prem and hud_mode == "In-Zone Only (Target Filter)") ? (is_in_z or (not any_in_zone and is_best)) : (valid or not hide_na)
+
+                    if pass_filter
+                        color row_bg      = col_ghost
+                        color row_txt     = txt_ghost
+                        string status_lbl = "-"
+
+                        if is_liq1 and liq_primary
+                            row_bg     := col_liq
+                            row_txt    := txt_liq
+                            status_lbl := "MOST LIQUID"
+                        else if is_in_z
+                            row_bg     := col_chamber
+                            row_txt    := txt_chamber
+                            status_lbl := is_liq1 ? "CHAMBER #1" : (is_best ? "CHAMBERED" : "IN ZONE")
+                        else if use_prem and is_best and not any_in_zone
+                            row_bg     := col_closest
+                            row_txt    := txt_closest
+                            status_lbl := "CLOSEST"
+                        else if valid
+                            if not use_prem
+                                status_lbl := max_liq_all > 0 ? (str.tostring(math.round((sc / max_liq_all) * 100.0), "#") + "% of #1") : "0%"
+                            else
+                                float diff_dlr = (pr - prem_ideal) * 100
+                                string sign_s  = diff_dlr > 0 ? "+" : ""
+                                status_lbl     := (is_liq1 ? "LIQ #1 " : "") + sign_s + "$" + str.tostring(diff_dlr, "#")
+
+                        int dc = 0
+                        if col_s
+                            table.cell(hud, dc, row_ptr, eff_root + " " + f_disp_strike(s_val) + " C", bgcolor=row_bg, text_color=row_txt, text_size=f_get_size(txt_sz))
+                            dc += 1
+                        if col_p
+                            table.cell(hud, dc, row_ptr, valid ? f_fmt_prem(pr) : "N/A", bgcolor=row_bg, text_color=row_txt, text_size=f_get_size(txt_sz))
+                            dc += 1
+                        if col_v
+                            table.cell(hud, dc, row_ptr, valid ? f_fmt_vol(sc, is_dollar_metric) : "-", bgcolor=row_bg, text_color=row_txt, text_size=f_get_size(txt_sz))
+                            dc += 1
+                        table.cell(hud, dc, row_ptr, status_lbl, bgcolor=row_bg, text_color=row_txt, text_size=f_get_size(txt_sz))
+                        row_ptr += 1
